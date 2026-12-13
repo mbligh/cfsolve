@@ -218,7 +218,7 @@ pub fn recover_probe(
 
 /// Recovers the stack outside a native method that a returned program calls while it starts,
 /// from the method call out to the page script's response handler that started the program
-/// (see [`ProgramCalls`]): the program's listener, any forwarder, and the handler.
+/// (see [`program_calls`]): the program's listener, any forwarder, and the handler.
 pub fn recover_program_call(
     source: &str,
     cases: &CaseOpcodes,
@@ -226,12 +226,8 @@ pub fn recover_program_call(
 ) -> Result<Geometry> {
     geometry(source, cases, |machine| {
         let mut frames = machine.method_call(call.opcode, call.passed)?;
-        let mut calls = ProgramCalls {
-            script: &machine.script,
-            found: Vec::new(),
-        };
-        calls.visit_program(machine.script.js().program);
-        let (arity, caller) = candidates::exactly_one(calls.found, "call of a returned program")?;
+        let found = program_calls(&machine.script);
+        let (arity, caller) = candidates::exactly_one(found, "call of a returned program")?;
         frames.extend(machine.listener(arity, "")?);
         frames.extend(caller);
         Ok(Chain {
@@ -528,14 +524,21 @@ impl<'a, 'cases> Machine<'a, 'cases> {
             let target = scope.target(call)?;
             // Find `Reflect.construct` in a binding or array slot, called directly or through a
             // helper.
-            let named = target
-                .callee
-                .is_some_and(|callee| self.script.constructs.contains(&callee));
-            let slotted = target
-                .slot
-                .is_some_and(|slot| self.script.construct_slots.contains(&slot));
-            if named || slotted {
-                found.push(target.frames(handler.frame.clone()));
+            let script = &self.script;
+            let named = script
+                .constructs
+                .iter()
+                .find(|(callee, _)| target.callee == Some(*callee));
+            let slotted = script
+                .construct_slots
+                .iter()
+                .find(|(slot, _)| target.slot == Some(*slot));
+            let wrapper = named.map(|(_, wrapper)| wrapper);
+            if let Some(wrapper) = wrapper.or(slotted.map(|(_, wrapper)| wrapper)) {
+                // A forwarding closure adds its frame above the handler's call.
+                let mut frames: Vec<Call> = wrapper.iter().cloned().collect();
+                frames.extend(target.frames(handler.frame.clone()));
+                found.push(frames);
             }
         }
         let reflected = !found.is_empty();
@@ -633,8 +636,18 @@ const PROGRAM_CALLER: &str = "XMLHttpRequest.<anonymous>";
 /// Finds calls of a returned program in every function. The response handler runs a returned
 /// script as `new Function(code)(a, b)` and a returned program, which it compiles first, with
 /// the same arguments: directly as `program(a, b)`, or through a function forwarding its first
-/// parameter, as `forward(program, a, b)`, possibly through call helpers. Records the arguments
-/// passed to the program and the frames from the forwarder, if any, to the handler.
+/// parameter, as `forward(program, a, b)`, possibly through call helpers. Returns the number of
+/// arguments passed to each program and the frames from the forwarder, if any, to the handler.
+fn program_calls(script: &Script<'_>) -> Vec<(usize, Vec<Call>)> {
+    let mut calls = ProgramCalls {
+        script,
+        found: Vec::new(),
+    };
+    calls.visit_program(script.js().program);
+    calls.found
+}
+
+/// The visitor behind [`program_calls`].
 struct ProgramCalls<'a, 's> {
     script: &'s Script<'a>,
     found: Vec<(usize, Vec<Call>)>,
@@ -883,13 +896,69 @@ impl<'a> Body<'a> {
     }
 }
 
+/// Matches `(function(c) { return function(a, b) { return c(a, b); }; })(object.construct)` and
+/// returns the frame of the anonymous closure, which both engines leave unnamed. The closure
+/// passes its parameters on in order.
+fn wrapped_construct<'a>(js: ast::Script<'a>, value: &'a Expression<'a>) -> Option<Call> {
+    let Expression::CallExpression(outer) = value else {
+        return None;
+    };
+    let [argument] = outer.arguments.as_slice() else {
+        return None;
+    };
+    if ast::member_str(member(argument.as_expression()?.without_parentheses())?)
+        != Some("construct")
+    {
+        return None;
+    }
+    let Expression::FunctionExpression(factory) = outer.callee.without_parentheses() else {
+        return None;
+    };
+    let factory = Body::of(factory);
+    let [held] = factory.parameters()?[..] else {
+        return None;
+    };
+    let Statement::ReturnStatement(returned) = factory.only_statement()? else {
+        return None;
+    };
+    let Expression::FunctionExpression(closure) = returned.argument.as_ref()?.without_parentheses()
+    else {
+        return None;
+    };
+    let closure = Body::of(closure);
+    let parameters = closure.parameters()?;
+    let Statement::ReturnStatement(returned) = closure.only_statement()? else {
+        return None;
+    };
+    let Expression::CallExpression(call) = returned.argument.as_ref()?.without_parentheses() else {
+        return None;
+    };
+    let forwards = js.refers_to(call.callee.without_parentheses(), held)
+        && call.arguments.len() == parameters.len()
+        && call
+            .arguments
+            .iter()
+            .zip(&parameters)
+            .all(|(argument, parameter)| {
+                argument.as_expression().is_some_and(|argument| {
+                    js.refers_to(argument.without_parentheses(), *parameter)
+                })
+            });
+    forwards.then(|| Call {
+        name: Name::same(String::new()),
+        site: Site::new(call),
+    })
+}
+
 /// The script's declared and assigned functions, and aliases for `Reflect.construct` and
 /// `Reflect.apply`.
 struct Script<'a> {
     functions: Vec<(Binding<'a>, Body<'a>)>,
-    constructs: Vec<Callee<'a>>,
-    /// Array slots containing `Reflect.construct`, indexed by array and slot.
-    construct_slots: Vec<(Binding<'a>, usize)>,
+    /// Bindings holding `Reflect.construct`, each with the frame of the closure it is wrapped in,
+    /// if any; see [`wrapped_construct`].
+    constructs: Vec<(Callee<'a>, Option<Call>)>,
+    /// Array slots holding `Reflect.construct`, indexed by array and slot, like `constructs`.
+    construct_slots: Vec<((Binding<'a>, usize), Option<Call>)>,
     applies: Vec<Callee<'a>>,
     /// Array slots containing `Reflect.apply`, indexed by array and slot.
     apply_slots: Vec<(Binding<'a>, usize)>,
@@ -1219,14 +1288,16 @@ impl<'a> Script<'a> {
         while let Expression::AssignmentExpression(inner) = value.without_parentheses() {
             value = &inner.right;
         }
-        let Some(member) = member(value.without_parentheses()) else {
-            return;
+        let value = value.without_parentheses();
+        let wrapper = wrapped_construct(js, value);
+        let method = match wrapper {
+            Some(_) => Some("construct"),
+            None => member(value).and_then(ast::member_str),
         };
-        let method = ast::member_str(member);
         if let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left {
             let name = Callee::Binding(js.binding(name));
             match method {
-                Some("construct") => self.constructs.push(name),
+                Some("construct") => self.constructs.push((name, wrapper.clone())),
                 Some("apply") => self.applies.push(name),
                 _ => {}
             }
@@ -1239,7 +1310,7 @@ impl<'a> Script<'a> {
         {
             let slot = (js.binding(array), index);
             match method {
-                Some("construct") => self.construct_slots.push(slot),
+                Some("construct") => self.construct_slots.push((slot, wrapper)),
                 Some("apply") => self.apply_slots.push(slot),
                 _ => {}
             }
@@ -2560,14 +2631,9 @@ mod tests {
             function d(){var p;if(z)new F(t)(x,y);else p(x,y)}\
             function l(){var p,q=[];if(z)new F(t)(x,y);else(q,k)(p,x,y)}";
         with_script(source, |script| {
-            let mut calls = ProgramCalls {
-                script,
-                found: Vec::new(),
-            };
-            calls.visit_program(script.js().program);
-            let [(forwarded, through), (direct, called), (detached, local)] = &calls.found[..]
-            else {
-                panic!("expected three program calls, found {}", calls.found.len());
+            let found = program_calls(script);
+            let [(forwarded, through), (direct, called), (detached, local)] = &found[..] else {
+                panic!("expected three program calls, found {}", found.len());
             };
             assert_eq!((*forwarded, *direct, *detached), (2, 2, 2));
             assert_eq!(v8_names(through), ["k", PROGRAM_CALLER]);
@@ -2723,6 +2789,27 @@ mod tests {
             assert_eq!(at(handler.site.v8), "a(");
             assert_eq!(at(handler.site.jsc), "(1");
             assert_eq!(at(applier.site.jsc), "(f");
+        });
+    }
+
+    /// A 9bc446e81c12-style alias holds `Reflect.construct` in a forwarding closure. Calls
+    /// through it resolve to the alias, and the closure adds an anonymous frame at its own call.
+    /// A closure that reorders its arguments is not a plain forwarder.
+    #[test]
+    fn construct_wrapped_in_a_forwarding_closure_adds_an_anonymous_frame() {
+        let source = "var K,L;K=(function(a){return function(b,c){return a(b,c)}})(Reflect.construct);\
+            L=(function(a){return function(b,c){return a(c,b)}})(Reflect.construct);\
+            function h(f,l){return K(f,l)}";
+        with_script(source, |script| {
+            let [(callee, Some(frame))] = script.constructs.as_slice() else {
+                panic!("one wrapped construct: {}", script.constructs.len());
+            };
+            assert!(frame.name.v8.is_empty() && frame.name.jsc.is_empty());
+            let at = |position: u32| &source[position as usize..][..2];
+            assert_eq!(at(frame.site.v8), "a(");
+            assert_eq!(at(frame.site.jsc), "(b");
+            let target = first_target(script, "h");
+            assert_eq!(target.callee, Some(*callee));
         });
     }
 }
