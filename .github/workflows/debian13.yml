@@ -4,6 +4,8 @@ on:
   push:
     branches: [master]
     tags: ['v*']
+  schedule:
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -11,10 +13,45 @@ permissions:
 
 concurrency:
   group: debian13-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: Check immutable release
+    runs-on: ubuntu-24.04
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/master ]]; then
+            tag="build-${GITHUB_SHA:0:12}"
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Propagate API errors, rather than mistaking them for missing releases.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq "$tag" <<< "$releases"; then
+            assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            grep -Fxq cfsolve-debian13-amd64.tar.gz <<< "$assets"
+            grep -Fxq SHA256SUMS <<< "$assets"
+            echo "Release $tag already published"
+            echo 'needed=false' >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $tag is not yet published"
+            echo 'needed=true' >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: preflight
+    if: needs.preflight.outputs.needed == 'true'
     name: Build on Debian 13 (amd64)
     runs-on: ubuntu-24.04
     container:
@@ -49,6 +86,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+
+      # Scheduled builds do not receive the push-triggered CI from a bot push.
+      - name: Validate scheduled source update
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          cargo test --all-features --locked
+          cargo clippy --all-targets --all-features --locked -- -D warnings
 
       - name: Compile the challenge CLI
         shell: bash
